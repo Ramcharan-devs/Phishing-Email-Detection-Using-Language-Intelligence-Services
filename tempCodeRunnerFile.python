@@ -1,0 +1,326 @@
+""
+Driver Drowsiness Detection System - Main Entry Point
+
+This system monitors:
+1. Eye Aspect Ratio (EAR) - detects eye closure
+2. Mouth Aspect Ratio (MAR) - detects yawning
+3. Head Pose (Pitch/Yaw) - detects head drooping
+4. PERCLOS - tracks eye closure percentage over time
+
+When drowsiness indicators exceed thresholds, audio and visual alerts are triggered.
+
+Usage:
+    python main.py
+
+Controls:
+    'q' - Quit
+    'r' - Reset PERCLOS tracking
+    'd' - Toggle debug visualization
+    's' - Save screenshot
+"""
+
+import time
+import cv2
+import numpy as np
+
+import config
+from face_detector import FaceDetector
+from eye_detector import EyeDetector, draw_eye_landmarks
+from mouth_detector import MouthDetector, draw_mouth_landmarks
+from head_pose import HeadPoseEstimator, draw_head_pose
+from perclos import PERCLOSTracker, BlinkTracker
+from alert_system import AlertSystem, draw_status_panel
+from alertness_state import AlertnessDetector, AlertnessState, get_state_color, get_state_message
+
+class DrowsinessDetector:
+    """
+    Main drowsiness detection system integrating all components.
+    """
+
+    def __init__(self, camera_index=0, alarm_sound=None):
+        """
+        Initialize the drowsiness detection system.
+
+        Args:
+            camera_index: Camera device index
+            alarm_sound: Path to alarm sound file
+        """
+        # Initialize components
+        self.face_detector = FaceDetector()
+        self.eye_detector = EyeDetector()
+        self.mouth_detector = MouthDetector()
+        self.head_pose_estimator = HeadPoseEstimator()
+        self.perclos_tracker = PERCLOSTracker()
+        self.blink_tracker = BlinkTracker()
+        self.alert_system = AlertSystem(alarm_sound)
+        self.alertness_detector = AlertnessDetector()  # New 2-state detector
+
+        # Camera setup
+        self.camera_index = camera_index
+        self.cap = None
+
+        # State tracking
+        self.is_running = False
+        self.debug_mode = True
+        self.frame_count = 0
+        self.start_time = None
+
+        # Consecutive frame counters for alert logic
+        self.ear_below_thresh_frames = 0
+        self.drowsy_alert_active = False
+
+    def start_camera(self):
+        """Initialize and start the camera."""
+        self.cap = cv2.VideoCapture(self.camera_index)
+
+        if not self.cap.isOpened():
+            raise RuntimeError(f"Failed to open camera at index {self.camera_index}")
+
+        # Set camera properties
+        if config.FRAME_WIDTH:
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.FRAME_WIDTH)
+        if config.FRAME_HEIGHT:
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.FRAME_HEIGHT)
+
+        self.is_running = True
+        self.start_time = time.time()
+
+        print("Camera started successfully")
+        print("Press 'q' to quit, 'd' for debug mode, 'r' to reset tracking")
+
+    def stop_camera(self):
+        """Stop the camera and release resources."""
+        self.is_running = False
+
+        if self.cap:
+            self.cap.release()
+
+        cv2.destroyAllWindows()
+        self.face_detector.release()
+
+        print("Camera stopped")
+
+    def process_frame(self, frame):
+        """
+        Process a single frame for drowsiness detection.
+
+        Args:
+            frame: BGR image from camera
+
+        Returns:
+            frame: Processed frame with visualizations
+            stats: Dictionary of detection metrics
+            alert_type: Type of alert to trigger (or None)
+        """
+        stats = {}
+        alert_type = None
+        frame_shape = frame.shape
+
+        # Detect face landmarks
+        landmarks, results = self.face_detector.detect(frame)
+
+        if landmarks is None:
+            # No face detected - reset all tracking to prevent false alerts
+            # when face reappears
+            self.alertness_detector.no_face_detected()
+            self.perclos_tracker.no_face_detected()
+
+            cv2.putText(frame, "No face detected", (30, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, config.COLOR_RED, 2)
+            return frame, stats, None
+
+        # Calculate EAR (Eye Aspect Ratio)
+        ear, left_ear, right_ear, left_coords, right_coords = \
+            self.eye_detector.get_ear(self.face_detector, landmarks, frame_shape)
+
+        stats['ear'] = ear
+        stats['eye_state'] = self.eye_detector.get_eye_state(ear)
+
+        # Update PERCLOS
+        perclos = self.perclos_tracker.update(ear)
+        stats['perclos'] = perclos
+        stats['drowsiness_level'] = self.perclos_tracker.get_drowsiness_level()
+
+        # Update blink tracking
+        self.blink_tracker.update(ear)
+
+        # Calculate MAR (Mouth Aspect Ratio)
+        mar, mouth_coords = self.mouth_detector.calculate_mar(
+            landmarks, frame_shape, self.face_detector
+        )
+        stats['mar'] = mar
+
+        # Check for yawning
+        is_yawning = self.mouth_detector.update(mar)
+
+        # Estimate head pose
+        pitch, yaw, roll, pose_success = self.head_pose_estimator.estimate(
+            landmarks, frame_shape, self.face_detector
+        )
+
+        if pose_success:
+            stats['pitch'] = pitch
+            stats['yaw'] = yaw
+            stats['roll'] = roll
+
+        # --- Alertness State Detection (2-state: DROWSY / SLEEPING) ---
+
+        # Get head pitch for alertness detection
+        head_pitch_value = pitch if pose_success else 0
+
+        # Update alertness state using new detector
+        alertness_state, eyes_closed_duration, confidence = self.alertness_detector.update(
+            ear=ear,
+            perclos=perclos,
+            head_pitch=head_pitch_value,
+            is_yawning=is_yawning
+        )
+
+        stats['alertness_state'] = alertness_state.value
+        stats['eyes_closed_duration'] = eyes_closed_duration
+        stats['alertness_confidence'] = confidence
+
+        # Map alertness state to alert type
+        if alertness_state == AlertnessState.SLEEPING:
+            alert_type = "SLEEPING"  # Emergency - person is sleeping
+        elif alertness_state == AlertnessState.DROWSY:
+            alert_type = "DROWSY"    # Warning - person is drowsy
+        # Note: ALERT state means no alert needed
+
+        # Additional yawn warning (only if not already in DROWSY/SLEEPING)
+        if is_yawning and alert_type is None:
+            alert_type = "YAWN"
+
+        # --- Visualization ---
+
+        if self.debug_mode:
+            # Draw face mesh contours
+            frame = self.face_detector.draw_landmarks(
+                frame, landmarks, draw_tesselation=False,
+                draw_contours=True, draw_irises=True
+            )
+
+            # Draw eye landmarks
+            frame = draw_eye_landmarks(frame, left_coords, right_coords)
+
+            # Draw mouth landmarks
+            if mouth_coords:
+                frame = draw_mouth_landmarks(frame, mouth_coords)
+
+            # Draw head pose
+            if pose_success:
+                frame = draw_head_pose(frame, landmarks, pitch, yaw, roll, self.face_detector)
+
+        # Calculate FPS
+        elapsed = time.time() - self.start_time
+        fps = self.frame_count / elapsed if elapsed > 0 else 0
+        stats['fps'] = fps
+
+        # Draw status panel
+        frame = draw_status_panel(frame, stats)
+
+        return frame, stats, alert_type
+
+    def run(self):
+        """
+        Main loop for drowsiness detection.
+        """
+        self.start_camera()
+
+        try:
+            while self.is_running:
+                ret, frame = self.cap.read()
+
+                if not ret:
+                    print("Failed to read frame")
+                    break
+
+                self.frame_count += 1
+
+                # Flip frame horizontally for mirror effect
+                frame = cv2.flip(frame, 1)
+
+                # Process frame
+                frame, stats, alert_type = self.process_frame(frame)
+
+                # Trigger alerts
+                if alert_type:
+                    if self.alert_system.trigger(alert_type):
+                        print(f"ALERT: {alert_type}")
+
+                    # Draw visual alert
+                    frame = self.alert_system.draw_visual_alert(frame, alert_type)
+
+                # Display frame
+                cv2.imshow("Drowsiness Detection", frame)
+
+                # Handle keyboard input
+                key = cv2.waitKey(1) & 0xFF
+
+                if key == ord('q'):
+                    break
+                elif key == ord('d'):
+                    self.debug_mode = not self.debug_mode
+                    print(f"Debug mode: {'ON' if self.debug_mode else 'OFF'}")
+                elif key == ord('r'):
+                    self.reset_tracking()
+                    print("Tracking reset")
+                elif key == ord('s'):
+                    self.save_screenshot(frame)
+
+        except KeyboardInterrupt:
+            print("\nInterrupted by user")
+
+        finally:
+            self.stop_camera()
+
+    def reset_tracking(self):
+        """Reset all tracking states."""
+        self.perclos_tracker.reset()
+        self.blink_tracker.reset()
+        self.mouth_detector.reset()
+        self.head_pose_estimator.reset()
+        self.alertness_detector.reset()  # Reset alertness state
+        self.ear_below_thresh_frames = 0
+        print("All tracking reset")
+
+    def save_screenshot(self, frame):
+        """Save current frame as screenshot."""
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        filename = f"screenshot_{timestamp}.jpg"
+        cv2.imwrite(filename, frame)
+        print(f"Screenshot saved: {filename}")
+
+def main():
+    """Main entry point."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Driver Drowsiness Detection System")
+    parser.add_argument("--camera", type=int, default=0,
+                        help="Camera index (default: 0)")
+    parser.add_argument("--alarm", type=str, default=None,
+                        help="Path to alarm sound file (WAV)")
+    parser.add_argument("--no-debug", action="store_true",
+                        help="Disable debug visualization")
+
+    args = parser.parse_args()
+
+    # Create and run detector
+    detector = DrowsinessDetector(
+        camera_index=args.camera,
+        alarm_sound=args.alarm
+    )
+
+    if args.no_debug:
+        detector.debug_mode = False
+
+    print("=" * 50)
+    print("Driver Drowsiness Detection System")
+    print("=" * 50)
+    print(f"EAR Threshold: {config.EAR_THRESHOLD}")
+    print(f"MAR Threshold: {config.MAR_THRESHOLD}")
+    print(f"PERCLOS Threshold: {config.PERCLOS_THRESHOLD}")
+    print(f"Head Pitch Threshold: {config.HEAD_PITCH_THRESHOLD}")
+    print("=" * 50)
+
+    detector.run()
